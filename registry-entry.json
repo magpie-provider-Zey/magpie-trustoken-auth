@@ -1,0 +1,11 @@
+{
+  "package": "magpie-trustoken-auth",
+  "name": "爱派 AiPy",
+  "providers": [
+    "trustoken"
+  ],
+  "summary": {
+    "en": "Sign in to 爱派 AiPy with a phone code; live models, 灵石 balance, daily check-in and daily tasks, invite-code rotation.",
+    "zh": "用手机号验证码登录 爱派 AiPy，自动签到、领每日任务灵石、滚动邀请码，模型目录按账号实时拉取。"
+  }
+}
