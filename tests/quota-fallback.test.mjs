@@ -128,6 +128,8 @@ test("usage: 账号接口正常时口径不变（余额来自 self.quota，不�
   assert.equal(u.windows[0].balance, 2052.6978)
   assert.equal(u.windows[0].used, undefined)
   assert.ok(!u.windows[0].display.includes("网关计费"))
+  assert.match(u.windows[0].balanceText, /累计消耗/)
+  assert.ok(!u.windows[0].balanceText.includes("网关计费"))
   assert.equal(u.error, undefined)
 })
 
@@ -146,6 +148,8 @@ test("usage: 登录令牌作废 → 改走网关计费，余额照常显示并�
   assert.equal(u.windows[0].balance.toFixed(2), "32002.84")
   assert.match(u.windows[0].display, /网关计费口径/)
   assert.match(u.windows[0].display, /签到不可用/)
+  assert.match(u.windows[0].balanceText, /网关计费口径/)
+  assert.match(u.windows[0].balanceText, /签到不可用/)
   // 「登录已失效」放在 plan 徽标上（账号行最显眼的那格），display 不再重复一遍
   assert.match(u.plan, /无法签到/)
   assert.equal(u.error, undefined)
@@ -162,6 +166,7 @@ test("usage: 账号接口只是网络抖动 → 一样走计费，但不诬指�
   })
   const u = await hook(async () => oauthAuth())
   assert.match(u.windows[0].display, /网关计费口径/)
+  assert.match(u.windows[0].balanceText, /网关计费口径/)
   assert.ok(!u.windows[0].display.includes("登录令牌已失效"))
 })
 

@@ -44,13 +44,15 @@ export function usageErrorText(e) {
   return redactText(String(e?.message ?? e)).slice(0, 300)
 }
 
-/** 钱包窗口：余额 + 累计消耗 + 来源说明（display 只是文字，不参与排序） */
+/** 钱包窗口：余额 + 累计消耗 + 来源说明（宿主钱包卡片不渲染 display，同步写 balanceText） */
 function walletWindow({ stones, used, sourceNote = "" }) {
+  const text = `${stones.toFixed(2)} 灵石（累计消耗 ${used.toFixed(2)}）${sourceNote}`
   return usageWindow({
     name: "灵石",
     balance: stones,
     unit: "灵石",
-    display: `${stones.toFixed(2)} 灵石（累计消耗 ${used.toFixed(2)}）${sourceNote}`,
+    display: text,
+    balanceText: text,
   })
 }
 

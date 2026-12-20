@@ -11,6 +11,10 @@
 
 未验证：08:00–22:00 窗口内的真实签到成功路径（当时处于窗口外，验证后只拿到「窗口未开启」）；magpie 宿主自动调度实际带新代码的一轮（需同步安装副本并重载插件后等下一轮）；点选汉字 / 图标题型不做自动识别，仅重开换题。
 
+## 0.4.11-local.20261221-wallet-text — 2026-12-21（钱包窗口文字改走 balanceText）
+
+`auth.usage` 的钱包窗口只给 `balance`，宿主钱包卡片渲染 `balanceText` 而忽略 `display`，导致「累计消耗」和网关计费口径说明在卡片上看不到。`walletWindow()` 现在同时写入 `balanceText`（与 `display` 同文案），并补正常/降级路径断言；`node --test` 196/196、`check.mjs` exit 0。
+
 ## 0.4.11-local.20261218-context-tag — 2026-12-18（上下文 1M/K tag、真实 output、账号过滤、回显统一改写）
 
 承接 2026-12-17 的公开 id 与回显修复（请求侧 json / SSE 回显至 `deepseek-v4.1-flash-1214`），本轮按 magpie 前端规则与账号可用性要求补齐模型目录和回显：
