@@ -25,8 +25,8 @@ export class ApiError extends Error {
   }
 }
 
-/** 人机验证错误：不是登录失效、不是模型错误，要用户自己在浏览器里手动完成 */
-export function captchaError(message = "上游要求人机验证（滑块 / captcha）：请在浏览器里手动完成验证后再试，插件不会代解", { status = 0, url = "" } = {}) {
+/** 人机验证错误：不是登录失效、不是模型错误；自动完成没成功时如实报告，由宿主下一轮重试 */
+export function captchaError(message = "上游要求人机验证（滑块 / captcha）：自动完成未成功，稍后会自动重试", { status = 0, url = "" } = {}) {
   return new ApiError(message, { status, code: "captcha", url, captcha: true })
 }
 
@@ -63,7 +63,7 @@ function parseBody(res, text, url = "") {
     body = text ? JSON.parse(text) : {}
   } catch {
     if (looksCaptcha(text)) {
-      throw captchaError(`上游要求人机验证（滑块 / captcha）：请在浏览器里手动完成验证后再试（HTTP ${res.status}）`, { status: res.status, url })
+      throw captchaError(`上游要求人机验证（滑块 / captcha）：自动完成未成功（HTTP ${res.status}）`, { status: res.status, url })
     }
     throw new ApiError(`返回的不是 JSON：${redactText(String(text ?? "")).slice(0, 200)}`, { status: res.status, url })
   }
@@ -114,10 +114,10 @@ async function request(url, { method = "GET", headers, body, timeout = TIMEOUT.s
  * cookie 发一次；还是挑战页，就用真浏览器跑一遍取 cookie，再重发一次。第二次仍然挑战就
  * 把响应原样交回去，由原来那套解析逻辑报错（不在这里吞掉）。
  */
-async function webCall(path, { method = "GET", token, uid, body } = {}) {
+async function webCall(path, { method = "GET", token, uid, body, headers: extraHeaders = null } = {}) {
   const url = `${WEB}${path}`
   const send = async (cookie) => {
-    const headers = webHeaders(token, uid)
+    const headers = { ...webHeaders(token, uid), ...(extraHeaders || {}) }
     if (cookie) headers.cookie = cookie
     const res = await fetch(url, {
       method,
@@ -149,18 +149,19 @@ async function webGet(path, token, uid) {
   return parseBody(res, text, url)
 }
 
-/**
- * POST 但**不因 success:false 抛异常** —— 签到/领奖的「今天已签」「未到时间」
- * 都是 HTTP 200 + success:false，属于正常业务结果，由调用方解释。
- */
-async function webPostSoft(path, token, uid, body) {
-  const { res, text, url } = await webCall(path, { method: "POST", token, uid, body })
+/** 上游风险层要求人机验证：HTTP 200 + success:false + code=verification_required（或带滑块文案） */
+function needsVerification(json) {
+  if (!json || json.success !== false) return false
+  return json.code === "verification_required" || looksCaptcha(json.message)
+}
+
+async function parseSoftPost(res, text, url) {
   let json
   try {
     json = text ? JSON.parse(text) : {}
   } catch {
     if (looksCaptcha(text)) {
-      throw captchaError(`上游要求人机验证（滑块 / captcha）：请在浏览器里手动完成验证后再试（HTTP ${res.status}）`, { status: res.status, url })
+      throw captchaError(`上游要求人机验证（滑块 / captcha）：自动完成未成功（HTTP ${res.status}）`, { status: res.status, url })
     }
     throw new ApiError(`返回的不是 JSON：${redactText(String(text ?? "")).slice(0, 200)}`, { status: res.status, url })
   }
@@ -173,6 +174,39 @@ async function webPostSoft(path, token, uid, body) {
       code: String(json?.code ?? ""),
       url,
     })
+  }
+  return json
+}
+
+/**
+ * POST 但**不因 success:false 抛异常** —— 签到/领奖的「今天已签」「未到时间」
+ * 都是 HTTP 200 + success:false，属于正常业务结果，由调用方解释。
+ *
+ * 传入 opts.verify 时：遇到「上游要求人机验证」先让 verify 自动拿验证票据
+ * （src/risk.mjs），带返回的请求头把原请求重试一次；重试结果照常返回给调用方。
+ */
+async function webPostSoft(path, token, uid, body, opts = {}) {
+  const verify = typeof opts.verify === "function" ? opts.verify : null
+  let got = await webCall(path, { method: "POST", token, uid, body, headers: opts.headers })
+  let json = await parseSoftPost(got.res, got.text, got.url)
+  if (verify && needsVerification(json)) {
+    let auth = null
+    try {
+      auth = await verify({ path, message: json?.message })
+    } catch (e) {
+      if (isCaptchaError(e)) throw e
+      throw captchaError(`自动完成人机验证失败：${redactText(String(e?.message ?? e))}`, { url: got.url })
+    }
+    if (auth?.name && auth?.value) {
+      got = await webCall(path, {
+        method: "POST",
+        token,
+        uid,
+        body,
+        headers: { ...(opts.headers || {}), [auth.name]: auth.value },
+      })
+      json = await parseSoftPost(got.res, got.text, got.url)
+    }
   }
   return json
 }
@@ -282,9 +316,9 @@ export async function checkinStatus(token, uid) {
   return body.data
 }
 
-/** 签到：success:false + message 是「未到窗口」等正常结果，不抛 */
-export async function doCheckin(token, uid) {
-  return webPostSoft("/api/user/checkin", token, uid)
+/** 签到：success:false + message 是「未到窗口」等正常结果，不抛；opts.verify 见 webPostSoft */
+export async function doCheckin(token, uid, opts = {}) {
+  return webPostSoft("/api/user/checkin", token, uid, undefined, opts)
 }
 
 export async function dailyTaskStatus(token, uid) {
@@ -292,8 +326,8 @@ export async function dailyTaskStatus(token, uid) {
   return body.data?.tasks ?? []
 }
 
-export async function claimDailyTask(token, uid, task_type) {
-  return webPostSoft("/api/user/daily_tasks/claim", token, uid, { task_type })
+export async function claimDailyTask(token, uid, task_type, opts = {}) {
+  return webPostSoft("/api/user/daily_tasks/claim", token, uid, { task_type }, opts)
 }
 
 /** 拿一个可用的 API key：优先 status===1 的，没有就创建一把 */

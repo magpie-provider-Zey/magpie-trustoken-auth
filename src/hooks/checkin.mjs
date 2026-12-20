@@ -39,6 +39,12 @@ import {
 const stones = (quota) => Number(quota || 0) / QUOTA_PER_STONE
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
+/** 默认的人机验证自动完成器：按需加载 risk.mjs（后台无头浏览器解腾讯滑块） */
+async function defaultVerify(args) {
+  const mod = await import("../risk.mjs")
+  return mod.verifyRequest(args)
+}
+
 /** 签到抖动区间（毫秒）：每次主动请求前随机等一会儿 */
 export const CHECKIN_JITTER_MIN_MS = 800
 export const CHECKIN_JITTER_MAX_MS = 2200
@@ -153,6 +159,7 @@ export function makeCheckin(c, deps = {}) {
   const randomFn = deps.random ?? Math.random
   const jitterRange = deps.jitterMs ?? null
   const settleMaxWaitMs = deps.settleMaxWaitMs ?? 120_000
+  const verify = typeof deps.verify === "function" ? deps.verify : defaultVerify
 
   const jitter = async () => {
     const ms = Array.isArray(jitterRange)
@@ -206,7 +213,7 @@ export function makeCheckin(c, deps = {}) {
             parts.push(`未到签到窗口（每日 08:00–22:00 北京时间，现在 ${hour} 点）`)
           } else {
             await jitter()
-            const r = await doCheckin(token, uid)
+            const r = await doCheckin(token, uid, { verify })
             if (r?.success) {
               const s = stones(r?.data?.total_reward)
               credit += s
@@ -214,7 +221,7 @@ export function makeCheckin(c, deps = {}) {
               parts.push(`签到 +${s} 灵石`)
             } else if (looksCaptcha(r?.message)) {
               captchaNeeded = true
-              parts.push(`签到需要人机验证（${redactText(r?.message) || "滑块 / captcha"}）：请在浏览器里手动完成后重试，插件不会代解`)
+              parts.push(`签到需要人机验证（${redactText(r?.message) || "滑块 / captcha"}）：自动完成未成功，下一轮自动重试`)
             } else {
               parts.push(`签到未成功：${redactText(r?.message) || "未知原因"}`)
             }
@@ -226,7 +233,7 @@ export function makeCheckin(c, deps = {}) {
         for (const t of tasks) {
           if (t.status !== "claimable") continue
           await jitter()
-          const r = await claimDailyTask(token, uid, t.task_type)
+          const r = await claimDailyTask(token, uid, t.task_type, { verify })
           if (r?.success) {
             const s = stones(r?.data?.reward)
             credit += s
@@ -234,7 +241,7 @@ export function makeCheckin(c, deps = {}) {
             parts.push(`${t.title} 领取 +${s} 灵石`)
           } else if (looksCaptcha(r?.message)) {
             captchaNeeded = true
-            parts.push(`${t.title} 需要人机验证（${redactText(r?.message) || "滑块 / captcha"}）：请在浏览器里手动完成后重试，插件不会代解`)
+            parts.push(`${t.title} 需要人机验证（${redactText(r?.message) || "滑块 / captcha"}）：自动完成未成功，下一轮自动重试`)
           } else {
             parts.push(`${t.title} 领取失败：${redactText(r?.message) || "未知原因"}`)
           }
@@ -339,7 +346,7 @@ export function makeCheckin(c, deps = {}) {
             status: () => dailyTaskStatus(token, uid),
             claim: async (task_type) => {
               await jitter()
-              return claimDailyTask(token, uid, task_type)
+              return claimDailyTask(token, uid, task_type, { verify })
             },
             maxWaitMs: !dailyTasksOn || stalledToday ? 0 : settleMaxWaitMs,
           })
@@ -378,11 +385,11 @@ export function makeCheckin(c, deps = {}) {
           message: parts.join("；"),
         }
       } catch (e) {
-        // 人机验证（滑块 / captcha）：如实报 captcha，提示手动完成，不代解、不谎报成功。
+        // 人机验证（滑块 / captcha）：自动完成没成功时如实报 captcha，不谎报成功；宿主下一轮会重试。
         if (isCaptchaError(e)) {
           return {
             outcome: "captcha",
-            message: "签到需要人机验证（滑块 / captcha）：请在浏览器里手动完成验证后再试；插件不会代解，也不会谎报成功",
+            message: `签到需要人机验证（滑块 / captcha）：自动完成未成功（${redactText(String(e?.message ?? e))}），下一轮自动重试`,
           }
         }
         // 登录令牌作废是最容易看错的一种失败：原话「无权进行此操作，access token 无效」

@@ -21,6 +21,7 @@
 - 上下文 1M 归一 / <1M K tag、上游真实 output、账号可用性过滤、旧快照与 config 刷新（`src/catalog.mjs`、`src/models.mjs`、`src/hooks/models.mjs`、`src/hooks/config.mjs`）；
 - 错误分类与脱敏（`src/status.mjs`、`src/infra/redact.mjs`）；
 - 默认安全的自动任务开关、请求闸门与续期单飞锁（`src/flags.mjs`、`src/infra/`）；
+- 签到 / 领奖遇人机验证（腾讯 TCaptcha）时后台无头浏览器自动完成并重试（`src/risk.mjs`）；
 - 自检脚本 `scripts/doctor.mjs` 与经 3426 shim 的低频烟测 `scripts/probe-live.mjs`。
 
 这些修改同样按 MIT License 提供，不改变上游版权归属。

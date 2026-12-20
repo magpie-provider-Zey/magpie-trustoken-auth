@@ -88,14 +88,16 @@ Trustoken（trustoken.cn）是 AiPy 的官方 token 分发商，`api.trustoken.c
 - **签到**：打开 `auto-checkin` 后，每天北京时间 08:00–22:00 执行 `POST /api/user/checkin`，基准 100 灵石，连续签到按阶梯加赠；请求串行排队，每次主动请求前加 800–2200ms 随机抖动。
 - **每日任务**：`daily_ai_1`（完成 1 次 AI 任务，50 灵石）、`daily_ai_5`（完成 5 次，150 灵石）。
 - **怎么补任务**（需同时打开 `auto-checkin` + `auto-daily-tasks`）：主路径是**纯 API 完整任务形态**（OpenAI/Python SDK 头组 + `aipy-task-id/depth` + `x-aipy-task-id/type` + 完整任务 prompt + `stream`/`include_usage`），模型固定最低价 `qwen3.8-flash`，任务间默认间隔 35 秒。没有 apiKey 或纯 API 全失败时，回退到本机 AiPy 客户端 `POST /api/aipy/createTask`（需客户端登录的是同一个号）。message 会写明预计消耗（每个任务约 1.8 万输入 + 最多 8,192 输出 token ≈ 5–6 灵石）。关闭时只领取 `claimable` 奖励，不补任务、不发付费请求。
+- **人机验证自动完成**：上游对签到 / 领取每日任务奖励会返回 `verification_required`（腾讯 TCaptcha）。插件读取 `/api/status` 的 `verification` 配置，在后台无头 Chromium 里打开官方验证码并自动完成滑块拼图（点选题会直接换下一题直到出现滑块题），拿到 `ticket|randstr` 后放进 `X-Risk-Tcaptcha` 请求头把原请求重试一次。票据一次性，每个需要验证的请求各取一张；自动完成失败时如实返回 `outcome: "captcha"`，由 magpie 下一轮重试。后台浏览器与登录弹窗共用同一个启动器（本机 Chrome / Edge / Brave / Chromium 等）。
 - **JS 反爬**：`/api/user/checkin/*`、`/api/user/daily_tasks/*` 前面有 521 JS 挑战；插件选项 `harvest-cookie`（默认关）打开时才允许 signin 遇 521 自动拉起无头 Chromium 取 `__jsl_clearance_s` cookie（只放内存、不落盘、single-flight）。
+- **实名限制**：上游提示「请先绑定手机号」等实名要求时，插件不代绑，会在 message 里原样报告，绑定后下一轮自动继续。
 - **独立脚本**：`node scripts/aipy-daily.mjs`（加 `--dry-run` 只看进度），适合 Windows 任务计划每天 08:05 跑一次（手动触发，不经过插件选项）。
 
 ### 插件选项
 
 | key | 默认 | 作用 |
 |---|---|---|
-| `auto-checkin` | 关 | 打开才执行签到 + 领取可领奖励；关 = `inactive`、零请求 |
+| `auto-checkin` | 关 | 打开才执行签到 + 领取可领奖励（遇人机验证自动在后台完成并重试）；关 = `inactive`、零请求 |
 | `auto-daily-tasks` | 关 | 打开才补每日 AI 任务（付费请求，message 写预计消耗）；需同时开 `auto-checkin` |
 | `harvest-cookie` | 关 | 打开才允许签到遇 521 JS 挑战时拉起无头浏览器取 cookie（single-flight） |
 | `mark-relogin` | 关 | 开 = 登录令牌失效时返回 `signIn: "expired"`，让 magpie 标记需重新登录（会停用该号直到重登） |
@@ -133,6 +135,7 @@ src/aipy-task-template.mjs  每日任务完整形态模板
 src/browser-login.mjs   受控浏览器登录
 src/oauth.mjs           OAuth 授权页流程
 src/jsl.mjs             521 JS 挑战 cookie（仅内存）
+src/risk.mjs            人机验证自动完成（腾讯 TCaptcha 滑块拼图，后台无头浏览器）
 src/pipeline/           回显修正（echo-model.mjs）与 SSE 规范（sse.mjs）
 src/infra/              脱敏、续期单飞锁、请求闸门
 src/hooks/              config / headers / loader / methods / models / refresh / usage / checkin

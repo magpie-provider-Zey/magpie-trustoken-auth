@@ -515,3 +515,18 @@ shim 在 `%USERPROFILE%\scoop\shims\chromium.exe`）和 Edge，弹窗注册却�
   否则只能改用「本机登录（读取 AiPy 会话）」。
 - **不是默认路径**：能起受控窗口时仍然走弹窗（那样才有 cookie）；回退只在启动失败时触发。
 - 判据：`tests/browser-fallback.test.mjs` 4 条（url 非空 + opened:false + 剪贴板 + instructions、能启动时 opened:true、剪贴板抛错不崩、空输入明确引导）。
+
+## 15. 签到 / 领奖人机验证自动完成（2026-12-21）
+
+- **触发**：`POST /api/user/checkin`、`POST /api/user/daily_tasks/claim` 被上游风险层要求验证时返回 HTTP 200 `{"success":false,"code":"verification_required","message":"请先完成人机验证"}`；只带错误/无效的 `X-Risk-Tcaptcha` 会返回「人机验证未通过，请重新完成验证」。
+- **站点配置**：`GET https://www.trustoken.cn/api/status` → `data.verification = { enabled:true, provider:"tencent", captcha_app_id:"191019766" }`。前端按 `provider` 选 `tencent` / `pow` 模块，验证头分别是 `X-Risk-Tcaptcha: <ticket>|<randstr>` 与 `X-Risk-Pow: <challenge_id>|<nonce>`；`/api/risk/challenge` 在腾讯模式下只返回 `captcha_app_id`。
+- **前端流程**：axios 响应拦截器发现 `verification_required` → `ensureVerification(action, true)` 弹 TCaptcha → `verificationHeaderConfig(token)` 取头名 → 把头合并进原请求重试一次。票据**一次性**：同一张票用过一次后，下一请求不带新票仍回 `verification_required`。
+- **腾讯题型**：TCaptcha 服务端在 `drag_ele.html` 模板里随机下发题型（实测同机连续 10 次：3 次「拖动下方滑块完成拼图」、7 次「请依次点击：汉字」；另有数字/图标点选）。本插件只自动解滑块拼图：其他题型直接 `destroy()` + 重新 `show()` 直到出现滑块题（每个点选题约 0.2–0.5 秒跳过）。
+- **滑块求解**（`src/risk.mjs`）：
+  1. 背景图 `#slideBg`（`cap_union_new_getcapbysig?img_index=1`，如 672×390）是原图在缺口处叠了半透明压暗遮罩；拼图素材 `img_index=0` 是一张 682×620 的精灵图，其中 alpha>128 的连通块（约 80–95 px 见方）即拼图块。
+  2. 在 iframe 内用 canvas 取两张图像素，把拼图块亮度模板在背景图上做归一化互相关（NCC），限制纵向搜索在拼图当前位置附近 ±8 px，峰值处即缺口（实测峰值 0.72–0.92，正确解均 > 0.72；低于 0.62 直接换题）。
+  3. 依据 `background-size` / `background-position` 把素材坐标映射到元素坐标，算出「缺口中心 − 拼图中心」的显示像素位移；再用 CDP `Input.dispatchMouseEvent` 在顶层页面坐标拖动 `.tc-slider-normal`（约 26–30 步、缓动 + 抖动），松手前读一次拼图元素 x 校准 1:1 位移。
+  4. `window.__capRes` 出现 `ret:0` 即成功，取 `ticket` 与 `randstr`。
+- **接入**：`api.mjs` 的 `webPostSoft` 收到 `verification_required`（或滑块文案）时调用 `opts.verify`（`checkin.mjs` 默认按需加载 `risk.mjs` 的 `verifyRequest`），带返回的请求头重试原请求一次；`verifyRequest` 用串行队列 + 单个无头 Chromium（复用 `launchLoginWindow` 与 AiPy UA，关闭时 `taskkill /T` 清理 profile）。验证器抛错转 `captchaError`，checkin 返回 `outcome:"captcha"` 并写「自动完成未成功」。
+- **实测边界（2026-12-21）**：单独求解 5–8 秒；`doCheckin` 经自动验证后拿到「距离下轮签到开启还有7个小时」（窗口外）；`trustoken#1xkqj6` 的两次领奖经自动验证后拿到上游真实业务提示「根据相关实名认证规则，请先绑定手机号，绑定手机号后才可领取奖励」——实名/绑定手机号是账号侧前置条件，插件不代绑。未验证：窗口内真实签到成功、宿主自动调度带新代码的一轮、POW provider。
+- 判据：`tests/auto-verify.test.mjs` 6 条（配置解析/映射、验证头、关闭、provider 不支持、签到与领奖重试、失败文案）+ `tests/local-patches.test.mjs` 更新后的 3 条 captcha 路径。

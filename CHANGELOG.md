@@ -1,3 +1,16 @@
+## 0.4.11-local.20261221-captcha — 2026-12-21（签到 / 领奖遇人机验证自动完成）
+
+上游对 `/api/user/checkin` 和 `/api/user/daily_tasks/claim` 增加了风险层验证：HTTP 200 `{ success:false, code:"verification_required", message:"请先完成人机验证" }`，前端弹腾讯 TCaptcha，完成后把 `ticket|randstr` 放进 `X-Risk-Tcaptcha` 请求头重试原请求。旧实现命中后只报 `outcome:"captcha"` 并提示手动完成，导致自动签到 / 领奖卡住。本轮按 Zey 要求改为自动完成验证：
+
+- **新增 `src/risk.mjs`**：读取 `/api/status` 的 `verification` 配置（`provider:"tencent"`、`captcha_app_id`），在后台无头 Chromium（复用 `browser-login.mjs` 的启动器与 AiPy UA）里注入官方 TCaptcha SDK；题型由腾讯服务端决定，点选汉字 / 图标题直接关掉重开直到出现滑块拼图题；滑块拼图在画布里提取素材的拼图块 alpha 轮廓，用归一化互相关在背景图里找被半透明遮罩压暗的缺口，再按 iframe 与元素坐标换算拖拽距离，用 CDP 发带抖动的鼠标轨迹拖动滑块；拿到 `ret:0` 的 `ticket|randstr` 后返回请求头 `X-Risk-Tcaptcha`。验证队列串行（同一时间只起一个浏览器），失败不落盘、不在错误/日志里输出票据。
+- **`src/api.mjs`**：`webCall` 支持额外请求头；`webPostSoft` 新增可选 `opts.verify`：遇到 `verification_required` 或滑块文案时调用验证器，带返回请求头把原请求重试一次；验证器抛错时转成 `captcha` 错误并在文案里写明「自动完成人机验证失败」；人机验证错误文案不再写「插件不会代解」。
+- **`src/hooks/checkin.mjs`**：`doCheckin` / `claimDailyTask`（含 `settleDailyTasks` 轮询领奖）都传入验证器（默认按需加载 `risk.mjs`，单测可注入假验证器）；自动完成未成功时如实返回 `outcome:"captcha"`，由 magpie 下一轮（约 30 分钟）重试。`index.mjs` 的 `auto-checkin` 选项说明补充「遇人机验证后台自动完成并重试」。
+- **测试与文档**：新增 `tests/auto-verify.test.mjs`（配置解析、路径→action、验证器成功/关闭/不支持 provider、签到自动验证重试、领奖自动验证重试、验证失败文案）；更新 `tests/local-patches.test.mjs` 三条旧「手动完成」断言。README / NOTICE / docs/internals.md 同步机制与限制。
+
+实测（真实上游，2026-12-21）：`verifyRequest` 单独求解平均 5–8 秒（首个滑块题偶尔需重开）；`doCheckin` 带自动验证后返回上游真实业务结果「距离下轮签到开启还有7个小时」；`trustoken#1xkqj6` 账号的每日任务领取经自动验证后返回真实业务提示「根据相关实名认证规则，请先绑定手机号，绑定手机号后才可领取奖励」——该号在被要求绑定手机号前无法领奖，插件无法代绑，只在 message 里原样报告。离线测试 196 条全过，`check.mjs` 29/0、`doctor.mjs` 通过、`check-ua.mjs` 0 失败。
+
+未验证：08:00–22:00 窗口内的真实签到成功路径（当时处于窗口外，验证后只拿到「窗口未开启」）；magpie 宿主自动调度实际带新代码的一轮（需同步安装副本并重载插件后等下一轮）；点选汉字 / 图标题型不做自动识别，仅重开换题。
+
 ## 0.4.11-local.20261218-context-tag — 2026-12-18（上下文 1M/K tag、真实 output、账号过滤、回显统一改写）
 
 承接 2026-12-17 的公开 id 与回显修复（请求侧 json / SSE 回显至 `deepseek-v4.1-flash-1214`），本轮按 magpie 前端规则与账号可用性要求补齐模型目录和回显：

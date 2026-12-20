@@ -92,14 +92,14 @@ test("patch: waitForLogin 能识别页面人机验证并提示手动完成", () 
   assert.ok(!/solveSlider|dragSlider/.test(src), "不许代解滑块")
 })
 
-test("checkin: 响应 JSON success:false 带滑块文案 → outcome:captcha", async (context) => {
+test("checkin: 响应 JSON success:false 带滑块文案 → outcome:captcha（自动完成未成功）", async (context) => {
   context.mock.method(globalThis, "fetch", async () =>
     Response.json({ success: false, message: "请完成滑块验证" }),
   )
   const result = await makeCheckin({})(async () => ({ type: "oauth", accountToken: "test", uid: "u-cap-1" }))
   assert.equal(result.outcome, "captcha")
   assert.match(result.message, /人机验证/)
-  assert.match(result.message, /手动完成/)
+  assert.match(result.message, /自动完成/)
 })
 
 test("checkin: 200 HTML 人机验证页 → outcome:captcha", async (context) => {
@@ -108,11 +108,12 @@ test("checkin: 200 HTML 人机验证页 → outcome:captcha", async (context) =>
   )
   const result = await makeCheckin({})(async () => ({ type: "oauth", accountToken: "test", uid: "u-cap-2" }))
   assert.equal(result.outcome, "captcha")
-  assert.match(result.message, /插件不会代解/)
+  assert.match(result.message, /自动完成/)
 })
 
-test("checkin: doCheckin 返回 success:false + 拖动滑块 → outcome:captcha", async (context) => {
+test("checkin: doCheckin 返回 success:false + 拖动滑块（自动完成拿不到票据）→ outcome:captcha", async (context) => {
   fixNow(context)
+  let verifyCalls = 0
   context.mock.method(globalThis, "fetch", async (url) => {
     const path = new URL(url).pathname
     if (path.endsWith("/checkin/status")) return Response.json({ success: true, data: { checked_in_today: false } })
@@ -121,10 +122,20 @@ test("checkin: doCheckin 返回 success:false + 拖动滑块 → outcome:captcha
     if (path.endsWith("/self")) return Response.json({ success: true, data: {} })
     throw new Error(`Unexpected request: ${path}`)
   })
-  const result = await makeCheckin({})(async () => ({ type: "oauth", accountToken: "test", uid: "u-cap-3" }))
+  const result = await makeCheckin(
+    {},
+    {
+      jitterMs: 0,
+      verify: async () => {
+        verifyCalls += 1
+        return null
+      },
+    },
+  )(async () => ({ type: "oauth", accountToken: "test", uid: "u-cap-3" }))
   assert.equal(result.outcome, "captcha")
+  assert.equal(verifyCalls, 1, "遇到滑块文案应尝试一次自动验证")
   assert.match(result.message, /请拖动滑块完成验证/)
-  assert.match(result.message, /插件不会代解/)
+  assert.match(result.message, /自动完成未成功/)
 })
 
 test("checkin: 普通成功 / 普通失败路径不回归", async (context) => {

@@ -31,7 +31,8 @@ export function looksChallenged(status, text) {
 
 /**
  * 人机验证（滑块 / captcha）的判据：响应正文或登录页文本里出现这些标记就算。
- * 只识别、**不代解**：命中后由调用方如实报 outcome:"captcha" / 提示用户手动完成。
+ * 只做识别：签到/领奖命中后由 api.mjs + src/risk.mjs 在后台自动完成验证并重试一次；
+ * 自动完成没成功时由调用方如实报 outcome:"captcha"。登录窗口仍由用户本人完成。
  * 注意别把「短信验证码」误判进来：这里不匹配单独的「验证码」。
  */
 const CAPTCHA_RE =
