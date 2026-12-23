@@ -1,3 +1,16 @@
+## 0.4.11-local.20261221-gift-window — 2026-12-21（赠送灵石按到期 + 额度走势）
+
+按 Zey 截图把 AiPy 的额度卡片改成参考 Bohrium 的「限时灵石（按到期）」结构，并修掉「剩余额度走势是一条直线 / Invalid Date」：
+
+- **新增 `src/api.mjs`**：`fetchGiftSummary` / `fetchGiftRecords` 读 `/api/user/gift/summary` 与 `/api/user/gift/records`（`page` / `page_size` / `status=valid`），兼容 `data.data` 与 `data.items` 两种嵌套；记录里的 `amount` / `remaining` 单位是 **quota**（实测 `total_gift=6,071,829` 对应 `self.quota=6,071,829`，即 1214.37 灵石），不是灵石。
+- **`src/hooks/usage.mjs`**：账号接口正常时并发读 `self` 与有效赠送记录，按 `expires_at` 合并成灵石包；有多批到期时窗口名 `限时灵石（按到期）`、`display` 给余额与累计消耗、`balanceText` 给「约剩 X 灵石；最早到期 YYYY-MM-DD（约 N）」，另加 `aside` 的 `灵石明细`（包数、合计、累计消耗、7 天内到期、最近到期、永久有效）。`used` 改为 `used_quota/(quota+used_quota)` 的累计占比，普通窗口有真实 share，宿主不再把它记成 100% 钱包直线；`expires_at=0` 归为永久有效，无到期包时退回普通「灵石」窗口。
+- **降级**：赠送接口失败（521 / 网络 / 形状变化）只跳过明细，仍用 `self` 口径返回普通「灵石」窗口；登录令牌作废仍走网关计费钱包 `balance` + `balanceText`。
+- **测试与文档**：`tests/quota-fallback.test.mjs` 新增赠送按到期合并、quota→灵石换算、永久包、分页、接口失败回退用例；`tests/engineering.test.mjs` 的 CHANGELOG 顶部检查同步本轮。`node --test` 200 条全过；`check.mjs` / `doctor.mjs` / `check-ua.mjs` 见本轮验证记录。
+
+实测（真实上游 `magpie quota refresh trustoken`，2026-12-21）：账号 `186****8246` 显示 `限时灵石（按到期）`，`used:87.08`、`runsOut:1214.3658`、`runsOutAt:2027-11-17`、明细 `剩余 1 个灵石包 · 合计 1214.37 灵石 · 累计消耗 8185.63 灵石 · 最近到期 2027-11-17`；另一账号 `1113.53 灵石（累计消耗 1086.47）`，明细为永久灵石包。证明 quota→灵石换算与到期窗口已在安装副本生效。
+
+未验证：未在 GUI 目检新窗口的进度条、`balanceText` 与 `灵石明细` 排版；未重放干净 0.4.11 副本的补丁集（本轮提交前会补）；未验证赠送接口在 521 JS 挑战下的 cookie 自动获取路径（降级路径已覆盖）。
+
 ## 0.4.11-local.20261221-captcha — 2026-12-21（签到 / 领奖遇人机验证自动完成）
 
 上游对 `/api/user/checkin` 和 `/api/user/daily_tasks/claim` 增加了风险层验证：HTTP 200 `{ success:false, code:"verification_required", message:"请先完成人机验证" }`，前端弹腾讯 TCaptcha，完成后把 `ticket|randstr` 放进 `X-Risk-Tcaptcha` 请求头重试原请求。旧实现命中后只报 `outcome:"captcha"` 并提示手动完成，导致自动签到 / 领奖卡住。本轮按 Zey 要求改为自动完成验证：

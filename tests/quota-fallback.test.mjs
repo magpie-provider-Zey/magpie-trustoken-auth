@@ -13,11 +13,17 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { ApiError, fetchBillingBalance, isAccountLoginDead } from "../src/api.mjs"
-import { makeUsage, usageErrorText, LOGIN_DEAD_HINT } from "../src/hooks/usage.mjs"
+import { makeUsage as makeUsageWithGifts, usageErrorText, LOGIN_DEAD_HINT } from "../src/hooks/usage.mjs"
 import { setOptionReader, optionOn, markReloginOn, MARK_RELOGIN_OPTION } from "../src/flags.mjs"
 import { usage } from "../src/quota.mjs"
 
 const ctx = { PROVIDER: "trustoken", PROVIDER_NAME: "爱派 AiPy" }
+const FIXED_NOW = Date.UTC(2026, 11, 21, 0, 0, 0)
+
+/** 旧用例不测赠送明细：默认注入「没有赠送记录」，避免离线测试访问上游 */
+function makeUsage(c, deps = {}) {
+  return makeUsageWithGifts(c, { fetchGifts: async () => ({ items: [], total: 0 }), now: FIXED_NOW, ...deps })
+}
 
 /** 上游对作废登录令牌的原话（HTTP 200 + success:false） */
 function deadTokenError() {
@@ -115,7 +121,7 @@ test("classify: 登录失效的 error 文案不再说「暂时」", () => {
 
 // ── usage 钩子三段行为 ───────────────────────────────────────────────
 
-test("usage: 账号接口正常时口径不变（余额来自 self.quota，不提计费）", async () => {
+test("usage: 账号接口正常时改为带占比的普通窗口（余额来自 self.quota，不再画 100% 钱包直线）", async () => {
   const hook = makeUsage(ctx, {
     fetchSelf: async () => ({ quota: 10_263_489, used_quota: 36_736_511 }),
     fetchBilling: async () => {
@@ -125,12 +131,99 @@ test("usage: 账号接口正常时口径不变（余额来自 self.quota，不�
   const u = await hook(async () => oauthAuth())
   assert.equal(u.windows.length, 1)
   assert.equal(u.windows[0].name, "灵石")
-  assert.equal(u.windows[0].balance, 2052.6978)
-  assert.equal(u.windows[0].used, undefined)
+  assert.equal(u.windows[0].balance, undefined)
+  assert.equal(u.windows[0].used, 78.16)
+  assert.equal(u.windows[0].display, "2052.70 灵石（累计消耗 7347.30）")
   assert.ok(!u.windows[0].display.includes("网关计费"))
-  assert.match(u.windows[0].balanceText, /累计消耗/)
-  assert.ok(!u.windows[0].balanceText.includes("网关计费"))
   assert.equal(u.error, undefined)
+})
+
+test("usage: 赠送灵石按到期合并成「限时灵石（按到期）」+「灵石明细」（gift 单位是 quota）", async () => {
+  const future = Math.floor((FIXED_NOW + 2 * 86400_000) / 1000)
+  const later = Math.floor((FIXED_NOW + 20 * 86400_000) / 1000)
+  const hook = makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 14_000_000, used_quota: 14_000_000 }), // 2800 灵石，已用 2800（剩余 50%）
+    fetchGifts: async () => ({
+      items: [
+        // gift 接口的 amount / remaining 是 quota：1 灵石 = 5000 quota
+        { status: "active", amount: 7_500_000, remaining: 6_000_000, expires_at: future }, // 1500 / 1200 灵石
+        { status: "active", amount: 5_000_000, remaining: 4_000_000, expires_at: future }, // 1000 / 800
+        { status: "active", amount: 2_500_000, remaining: 2_500_000, expires_at: later }, // 500 / 500
+        { status: "active", amount: 1_500_000, remaining: 1_500_000, expires_at: 0 }, // 永久 300
+        { status: "active", amount: 2_000_000, remaining: 0, expires_at: later }, // 用光
+        { status: "expired", amount: 3_500_000, remaining: 3_500_000, expires_at: future }, // 已过期不算
+      ],
+      total: 6,
+    }),
+  })
+  const u = await hook(async () => oauthAuth())
+  assert.equal(u.windows.length, 2)
+  const [main, detail] = u.windows
+  assert.equal(main.name, "限时灵石（按到期）")
+  assert.equal(main.used, 50)
+  assert.equal(main.runsOut, 2000, "同一到期时刻的两个包合并成一个到期批")
+  assert.equal(main.runsOutAt, new Date(future * 1000).toISOString())
+  assert.match(main.display, /^约剩 2800 灵石；最早到期 \d{4}-\d{2}-\d{2}（约 2000）$/, "主行照 Bohrium 写余额与最早到期")
+  assert.equal(detail.name, "灵石明细")
+  assert.equal(detail.aside, true)
+  assert.equal(detail.used, 0)
+  assert.match(detail.display, /剩余 3 个灵石包/)
+  assert.match(detail.display, /合计 2800 灵石/)
+  assert.match(detail.display, /7 天内到期 2000/)
+  assert.match(detail.display, /累计消耗 2800 灵石/)
+  assert.match(detail.display, /永久有效 300 灵石/)
+  assert.doesNotThrow(() => usage(u))
+})
+
+test("usage: 只有永久包时保留普通「灵石」窗口，累计占比仍可画线", async () => {
+  const hook = makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 5_000_000, used_quota: 5_000_000 }), // 1000 灵石，已用 1000
+    fetchGifts: async () => ({
+      items: [{ status: "active", amount: 5_000_000, remaining: 5_000_000, expires_at: 0 }],
+      total: 1,
+    }),
+  })
+  const u = await hook(async () => oauthAuth())
+  assert.equal(u.windows[0].name, "灵石")
+  assert.equal(u.windows[0].used, 50)
+  assert.equal(u.windows[0].display, "1000 灵石（累计消耗 1000）")
+  assert.equal(u.windows[1].name, "灵石明细")
+  assert.equal(u.windows[1].aside, true)
+  assert.match(u.windows[1].display, /永久有效 1000 灵石/)
+})
+
+test("usage: 赠送记录只有 2 页以内的分页会被翻完（total 跨页）", async () => {
+  const seen = []
+  const future = Math.floor((FIXED_NOW + 2 * 86400_000) / 1000)
+  const hook = makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 5_000_000, used_quota: 0 }),
+    fetchGifts: async (_token, _uid, { page }) => {
+      seen.push(page)
+      return {
+        items: [{ status: "active", amount: 2_500_000, remaining: 2_500_000, expires_at: future }],
+        total: 150,
+      }
+    },
+  })
+  const u = await hook(async () => oauthAuth())
+  assert.deepEqual(seen, [1, 2])
+  assert.equal(u.windows[0].name, "限时灵石（按到期）")
+  assert.equal(u.windows[0].runsOut, 1000, "两页各 500 灵石，同一到期日合并")
+})
+
+test("usage: 赠送接口失败时仍用 self 口径返回普通窗口，不拖垮整张卡", async () => {
+  const hook = makeUsage(ctx, {
+    fetchSelf: async () => ({ quota: 5_000_000, used_quota: 5_000_000 }),
+    fetchGifts: async () => {
+      throw new Error("HTTP 521")
+    },
+  })
+  const u = await hook(async () => oauthAuth())
+  assert.equal(u.error, undefined)
+  assert.equal(u.windows.length, 1)
+  assert.equal(u.windows[0].name, "灵石")
+  assert.equal(u.windows[0].used, 50)
+  assert.equal(u.windows[0].balance, undefined)
 })
 
 test("usage: 登录令牌作废 → 改走网关计费，余额照常显示并写明签到要重新登录", async () => {

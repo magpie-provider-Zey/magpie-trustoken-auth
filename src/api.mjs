@@ -250,6 +250,32 @@ export async function fetchSelf(token, uid) {
   return body.data
 }
 
+/** 赠送灵石汇总（可选字段 active_gift / expiring_soon / expired_gift），接口形状变化时返回空对象 */
+export async function fetchGiftSummary(token, uid) {
+  const body = await webGet("/api/user/gift/summary", token, uid)
+  const data = body?.data?.data ?? body?.data
+  return data && typeof data === "object" && !Array.isArray(data) ? data : {}
+}
+
+/** 赠送灵石明细（status: all | valid | consumed | expired），返回 items 与 total */
+export async function fetchGiftRecords(token, uid, { page = 1, pageSize = 100, status = "valid" } = {}) {
+  const query = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+    status: String(status),
+  })
+  const body = await webGet(`/api/user/gift/records?${query}`, token, uid)
+  const nested = body?.data?.data
+  const data = nested && typeof nested === "object" ? nested : body?.data
+  const items = Array.isArray(data?.items)
+    ? data.items
+    : Array.isArray(body?.data?.items)
+      ? body.data.items
+      : []
+  const total = Number(data?.total ?? body?.data?.total)
+  return { items, total: Number.isFinite(total) && total >= 0 ? total : items.length }
+}
+
 export async function fetchTokenList(token, uid) {
   const body = await webGet("/api/token/?p=0&size=100", token, uid)
   return Array.isArray(body.data) ? body.data : (body.data?.items ?? [])

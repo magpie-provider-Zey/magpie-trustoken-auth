@@ -80,6 +80,9 @@ Trustoken（trustoken.cn）是 AiPy 的官方 token 分发商，`api.trustoken.c
 ## 额度
 
 - 灵石余额 = `/api/user/self` 的 `quota ÷ 5000`。
+- 账号接口正常时额外读 `/api/user/gift/records?status=valid`，把赠送灵石按到期时刻合并成「限时灵石（按到期）」+「灵石明细」：`amount` / `remaining` 是 quota（÷5000 才是灵石），`expires_at=0` 表示永久有效；`runsOutAt` / `runsOut` 指向最早到期的那一批。`used` 用 `used_quota ÷ (quota + used_quota)` 的累计消耗占比，钱包窗不再被宿主记成永远 100% 剩余。
+- 赠送接口失败时退回普通「灵石」窗口，仍用 `self` 的余额与累计消耗，不把附加读取失败当成额度错误。
+- 登录令牌失效时余额仍走网关计费口径（钱包 `balance` + `balanceText`），并在 `plan` 上标注「无法签到」。
 - 换算：500,000 quota = 1 元；100 灵石 = 1 元。
 
 ## 签到与每日任务

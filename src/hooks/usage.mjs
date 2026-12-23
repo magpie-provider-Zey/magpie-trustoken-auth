@@ -20,7 +20,7 @@
 // 「网关计费口径」和「登录令牌已失效，签到需重新登录」——
 // 既不假装一切正常，也不把整个账号（其实还能跑模型）报成不可用。
 
-import { fetchSelf, fetchBillingBalance, isAccountLoginDead } from "../api.mjs"
+import { fetchSelf, fetchBillingBalance, fetchGiftRecords, isAccountLoginDead } from "../api.mjs"
 import { markReloginOn } from "../flags.mjs"
 import { QUOTA_PER_STONE } from "../context.mjs"
 import { usage as buildUsage, usageWindow } from "../quota.mjs"
@@ -56,10 +56,162 @@ function walletWindow({ stones, used, sourceNote = "" }) {
   })
 }
 
+const GIFT_PAGE_SIZE = 100
+const GIFT_MAX_PAGES = 5
+
+function fmtStones(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return "0"
+  const rounded = Math.round(n * 100) / 100
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(2)
+}
+
+function beijingDay(ms) {
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 10)
+}
+
+function parseGiftExpiry(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return n < 1e12 ? n * 1000 : n
+}
+
+async function readAllGiftRecords(readGifts, token, uid) {
+  const first = await readGifts(token, uid, { page: 1, pageSize: GIFT_PAGE_SIZE, status: "valid" })
+  const items = Array.isArray(first?.items) ? [...first.items] : []
+  const total = Number(first?.total)
+  const pageCount = Math.min(GIFT_MAX_PAGES, Math.max(1, Math.ceil((Number.isFinite(total) ? total : items.length) / GIFT_PAGE_SIZE)))
+  if (pageCount > 1) {
+    const rest = await Promise.all(
+      Array.from({ length: pageCount - 1 }, (_, index) =>
+        readGifts(token, uid, { page: index + 2, pageSize: GIFT_PAGE_SIZE, status: "valid" }),
+      ),
+    )
+    for (const page of rest) if (Array.isArray(page?.items)) items.push(...page.items)
+  }
+  return { items }
+}
+
+/**
+ * 把 /api/user/gift/records 的有效记录按到期时刻合并成灵石包。
+ *
+ * ⚠ 单位：gift 接口的 amount / remaining 是 **quota**，不是灵石（2026-12-21 实测：
+ *   total_gift 6,071,829 对上 self.quota 6,071,829，正好是 1214.37 灵石 × 5000）。
+ *   这里统一换成灵石，不把 quota 当灵石显示。
+ * expires_at=0 视为永久有效。
+ */
+function giftDataOf(items, nowMs) {
+  const groups = new Map()
+  let permanent = 0
+  let permanentCount = 0
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || typeof item !== "object") continue
+    const status = String(item.status ?? "active").toLowerCase()
+    if (status && status !== "active" && status !== "valid") continue
+    const amount = Number(item.amount) / QUOTA_PER_STONE
+    const remaining = Number(item.remaining ?? item.amount) / QUOTA_PER_STONE
+    if (!Number.isFinite(remaining) || remaining <= 0) continue
+    const expires = parseGiftExpiry(item.expires_at ?? item.expiresAt)
+    if (!expires) {
+      permanent += remaining
+      permanentCount += 1
+      continue
+    }
+    if (expires <= nowMs) continue
+    const group = groups.get(expires) || { expires, remaining: 0, granted: 0, count: 0 }
+    group.remaining += remaining
+    group.granted += Number.isFinite(amount) && amount > 0 ? amount : remaining
+    group.count += 1
+    groups.set(expires, group)
+  }
+  const expiring = [...groups.values()].sort((a, b) => a.expires - b.expires)
+  return { expiring, permanent, permanentCount }
+}
+
+function stoneWindows({ stones, used, giftData, nowMs }) {
+  const total = Math.max(0, Number(stones) || 0)
+  const usedNum = Math.max(0, Number(used) || 0)
+  const usedPercent = total <= 0 ? 100 : Math.min(100, Math.max(0, (usedNum / (usedNum + total)) * 100))
+  const usedRounded = Math.round(usedPercent * 100) / 100
+  const expiring = giftData?.expiring ?? []
+  const permanent = giftData?.permanent ?? 0
+  const permanentCount = giftData?.permanentCount ?? 0
+  const giftRemaining = expiring.reduce((sum, lot) => sum + lot.remaining, 0) + permanent
+
+  if (expiring.length > 0) {
+    const first = expiring[0]
+    const day = beijingDay(first.expires)
+    const display =
+      expiring.length > 1
+        ? `约剩 ${fmtStones(total)} 灵石；最早到期 ${day}（约 ${fmtStones(first.remaining)}）`
+        : `约剩 ${fmtStones(total)} 灵石；最早到期 ${day}`
+    const parts = [`剩余 ${expiring.length + permanentCount} 个灵石包`]
+    if (giftRemaining > 0.005) parts.push(`合计 ${fmtStones(giftRemaining)} 灵石`)
+    parts.push(`累计消耗 ${fmtStones(usedNum)} 灵石`)
+    const outside = total - giftRemaining
+    if (outside > 0.005) parts.push(`另有 ${fmtStones(outside)} 灵石余额`)
+    const soonLimit = nowMs + 7 * 24 * 3600_000
+    const soon = expiring.filter((lot) => lot.expires <= soonLimit)
+    if (soon.length > 0) {
+      const soonTotal = soon.reduce((sum, lot) => sum + lot.remaining, 0)
+      parts.push(`7 天内到期 ${fmtStones(soonTotal)}（${beijingDay(soon[0].expires)}）`)
+    }
+    parts.push(`最近到期 ${day}`)
+    if (permanent > 0) parts.push(`永久有效 ${fmtStones(permanent)} 灵石`)
+    return [
+      usageWindow({
+        name: "限时灵石（按到期）",
+        used: usedRounded,
+        unit: "灵石",
+        display,
+        runsOutAt: new Date(first.expires).toISOString(),
+        runsOut: first.remaining,
+      }),
+      usageWindow({
+        name: "灵石明细",
+        used: 0,
+        aside: true,
+        unit: "灵石",
+        display: parts.join(" · "),
+      }),
+    ]
+  }
+
+  const windows = [
+    usageWindow({
+      name: "灵石",
+      used: usedRounded,
+      unit: "灵石",
+      display: `${fmtStones(total)} 灵石（累计消耗 ${fmtStones(usedNum)}）`,
+      balanceText: `${fmtStones(total)} 灵石（累计消耗 ${fmtStones(usedNum)}）`,
+    }),
+  ]
+  if (giftData && (permanent > 0 || permanentCount > 0)) {
+    const parts = [`剩余 ${permanentCount} 个永久灵石包`]
+    if (giftRemaining > 0.005) parts.push(`合计 ${fmtStones(giftRemaining)} 灵石`)
+    parts.push(`累计消耗 ${fmtStones(usedNum)} 灵石`, `永久有效 ${fmtStones(permanent)} 灵石`)
+    windows.push(
+      usageWindow({
+        name: "灵石明细",
+        used: 0,
+        aside: true,
+        unit: "灵石",
+        display: parts.join(" · "),
+      }),
+    )
+  }
+  return windows
+}
+
 export function makeUsage(c, deps = {}) {
   // 依赖可注入：离线测试不该打真上游
   const readSelf = deps.fetchSelf ?? ((token, uid) => fetchSelf(token, uid))
   const readBilling = deps.fetchBilling ?? ((apiKey) => fetchBillingBalance(apiKey))
+  const readGifts = deps.fetchGifts ?? ((token, uid, options) => fetchGiftRecords(token, uid, options))
+  const nowOf =
+    typeof deps.now === "function"
+      ? deps.now
+      : () => (Number.isFinite(deps.now) ? deps.now : Date.now())
 
   // 开关读不到就当关：默认绝不改账号状态
   const optionOf = deps.option ?? ((key) => markReloginOn(c.PROVIDER))
@@ -82,16 +234,25 @@ export function makeUsage(c, deps = {}) {
     // 连账号令牌和网关令牌都没有：这句不是「暂时」，直说
     if (!token && !apiKey) return { error: "没有账号 token，请重新登录", windows: [] }
 
-    // ── ① 首选：账号接口（权威口径，带 used_quota） ──────────────────
+    // ── ① 首选：账号接口（权威口径，带 used_quota 与赠送灵石包） ──────
     if (token) {
       try {
         const self = await readSelf(token, auth.uid)
         const stones = Number(self?.quota || 0) / QUOTA_PER_STONE
         const used = Number(self?.used_quota || 0) / QUOTA_PER_STONE
         const plan = stones > 0 ? "灵石制" : "已耗尽"
+        const nowMs = Number(nowOf())
+        let giftData = null
+        try {
+          const records = await readAllGiftRecords(readGifts, token, auth.uid)
+          giftData = giftDataOf(records.items, nowMs)
+        } catch {
+          // 赠送明细是增强信息：接口失败时仍用 self 的余额与累计消耗画普通窗口，
+          // 不让附加读取把整张额度卡片变成错误。
+        }
         return buildUsage({
           plan,
-          windows: [walletWindow({ stones, used })],
+          windows: stoneWindows({ stones, used, giftData, nowMs }),
         })
       } catch (e) {
         loginError = e
