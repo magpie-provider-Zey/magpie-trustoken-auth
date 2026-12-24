@@ -198,6 +198,8 @@ DSH 侧的同一个请求（`session.v4.jsonl.zstd`，zstd 多帧，要用流式
 
 ⚠ **限流类不翻 402**：magpie 的 quotaWords 本来就认「限流/频率/rate limit/too many requests」，而 402 会被读成 failCredit（30 分钟）—— 把一次限流升级成「账户欠费半小时」是错的。上游把限流写成 400 且明说分钟窗口的，才翻 429。
 
+**错误带出模型 id（2026-12-24）**：上游报错（429 原文、本地冷却 429）看不出是哪个模型出的错。loader 取实际发往上游的模型 id（改写后的请求体优先，回退请求侧并去 `trustoken/` 前缀、按目录映射回上游 id），传给 `rewriteRefusal` / `rewriteHttpError`：响应头 `x-magpie-error-model`、结构化错误体 `error.model`、文案「模型 <上游 id>：…」（本地冷却 429 文案写「（模型 <id>）」）；原样放行的 400/422 只补头与 `error.model`，不改状态码与原文。模型 id 进错误文案/响应头前经 `sanitizeModelId` 脱敏截断。请求没带模型时不写模型字段。
+
 
 ## 11. 实测：登录入口按「本机有没有账号」自动分流（2026-10-30）
 

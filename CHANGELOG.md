@@ -1,3 +1,14 @@
+## 0.4.11-local.20261224-error-model — 2026-12-24（错误响应带出模型 id）
+
+上游报错时看不出是哪个模型出的错（429 原文不含模型名、本地冷却 429 也不带模型 id）。本轮让 429/404/400 等错误响应带出**实际发往上游的模型 id**：
+
+- **`src/status.mjs`**：新增 `ERROR_MODEL_HEADER = "x-magpie-error-model"` 与 `sanitizeModelId`（去空白 + 脱敏 + 截断 120 字）。`classifyHttpError(status, text, headers, modelId)` 传入模型 id 时文案开头写「模型 <上游 id>：…」；不传时文案不变。`rewriteHttpError(res, modelId)` 改写后的错误响应头带 `x-magpie-error-model`、错误体带 `error.model`、`error.message` 带模型 id。`rewriteRefusal(res, modelId)` 对 400/422 语义翻译后的响应（→502/402/404/429）同样带头，原文是 JSON 且已有 `error` 对象时补 `error.model`（已有不覆盖）；原样放行的 400/422 在不传模型 id 时仍返回**同一个 Response 对象**（测试锁），传了模型 id 时只补头与 `error.model`，语义、状态码、原文不动。
+- **`src/hooks/loader.mjs`**：`upstreamModelFor(hints, upstreamInit)` 取实际发往上游的模型 id（改写后的请求体优先，回退请求侧 hints 并去 `trustoken/` 等前缀、按目录映射回上游 id），传给 `rewriteRefusal` / `rewriteHttpError`；剩下的非 2xx（如原样放行的 400）由 `withErrorModelHeader` 只补 `x-magpie-error-model` 响应头、body 不动。本地冷却 429 `localCooldownResponse(retryAfterMs, model)` 文案写「（模型 <上游 id>）」并带 `error.model` 与 `x-magpie-error-model`；请求没有模型时不写模型。
+- **测试**：`tests/error-policy.test.mjs` 新增 3 条（`classifyHttpError`/`rewriteHttpError` 文案、头、体带模型 id 与脱敏；loader 对上游 429/404/400→502/400 原样放行都带实际发往上游的 id 且公开 id 映射成 `deepseek-flash`；本地冷却 429 文案/头带模型名、无模型时不写）。`tests/engineering.test.mjs` 顶部一节断言改到本轮。`node --test` 203/203、`node tests/error-classify.mjs` 26/26、`node scripts/check.mjs`、`node scripts/doctor.mjs` 见本轮验证。
+- **文档**：README 错误处理一条补「错误响应头带 `x-magpie-error-model`、错误体带 `error.model`、文案写明模型 id」；docs/internals.md 10.4 同步。`npm test` 会一起跑 `error-classify`。
+
+未验证：未逐个实发真实上游错误响应复现 429/404/400 的模型 id 文案（上游对未知模型名回 200 回落，未拿到真实 404）；未在 magpie GUI 目检响应头；未重切 `plugin-patches` 补丁集。
+
 ## 0.4.11-local.20261221-gift-window — 2026-12-21（赠送灵石按到期 + 额度走势）
 
 按 Zey 截图把 AiPy 的额度卡片改成参考 Bohrium 的「限时灵石（按到期）」结构，并修掉「剩余额度走势是一条直线 / Invalid Date」：

@@ -171,3 +171,98 @@ test("loader: 429 Retry-After 过大（>10s）不空等，直接回本地 429=42
   assert.equal(res2.headers.get("x-trustoken-error-kind"), "local_cooldown")
   assert.equal(calls, 1)
 })
+
+test("error-model: classifyHttpError 带模型 id 时文案写明模型，rewriteHttpError 头/体都带", async () => {
+  const c = classifyHttpError(429, "too many requests", null, "deepseek-flash")
+  assert.equal(c.kind, "rate_limit")
+  assert.match(c.message, /^模型 deepseek-flash：上游限流（429）/)
+  const noModel = classifyHttpError(429, "too many requests")
+  assert.ok(!noModel.message.includes("模型 "), "不传模型 id 时文案保持原样")
+
+  const rate = await rewriteHttpError(resp(429, { error: { message: "too many requests" } }, { "retry-after": "17" }), "deepseek-flash")
+  assert.equal(rate.status, 429)
+  assert.equal(rate.headers.get("x-magpie-error-model"), "deepseek-flash")
+  const body = await rate.json()
+  assert.equal(body.error.model, "deepseek-flash")
+  assert.match(body.error.message, /模型 deepseek-flash：上游限流/)
+  assert.match(body.error.message, /Retry-After/)
+
+  const model = await rewriteHttpError(resp(404, { message: "model_not_found" }), "qwen3.8-flash")
+  assert.equal(model.headers.get("x-magpie-error-model"), "qwen3.8-flash")
+  const mbody = await model.json()
+  assert.equal(mbody.error.model, "qwen3.8-flash")
+  assert.match(mbody.error.message, /模型 qwen3\.8-flash：模型不可用（404）/)
+
+  // 模型 id 进头/体/文案前脱敏
+  const dirty = await rewriteHttpError(resp(429, { message: "slow" }), "sk-abcdefghijklmnopqrstuvwxyz123456")
+  assert.equal(dirty.headers.get("x-magpie-error-model"), "[REDACTED]")
+  assert.equal((await dirty.json()).error.model, "[REDACTED]")
+})
+
+test("loader: 上游 429/404/400 响应带出实际发往上游的模型 id（公开 id 也映射回上游 id）", async () => {
+  const cases = [
+    [429, { error: { message: "您已达到总请求数限制：1分钟内最多请求60次" } }, 429, "deepseek-flash"],
+    [404, { message: "model_not_found" }, 404, "deepseek-flash"],
+    [400, { error: { code: "bad_response_status_code", message: "bad response status code 400" } }, 502, "deepseek-flash"],
+    [400, { error: { message: "invalid_text_request" } }, 400, "deepseek-flash"],
+  ]
+  for (const [upStatus, upBody, outStatus, upModel] of cases) {
+    const loader = makeLoader({}, {
+      gate: noWaitGate(),
+      fetch: async () => resp(upStatus, upBody),
+    })
+    const l = await loader(async () => ({ type: "oauth", apiKey: "K-EM" }))
+    const r = await l.fetch("https://api.trustoken.cn/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "deepseek-v4.1-flash-1214", messages: [] }),
+    })
+    assert.equal(r.status, outStatus, `${upStatus} -> ${outStatus}`)
+    assert.equal(r.headers.get("x-magpie-error-model"), upModel, `${upStatus} 响应头要带模型 id`)
+    if (upStatus === 400 && outStatus === 502) {
+      const j = await r.json()
+      assert.equal(j.error.model, upModel, "翻译后 502 错误体要带模型 id")
+    } else if (upStatus === 400 && outStatus === 400) {
+      const j = await r.json()
+      assert.equal(j.error.model, upModel, "原样放行的 400 错误体也要带模型 id")
+      assert.equal(j.error.message, "invalid_text_request", "原错误信息保持")
+    } else {
+      const j = await r.json()
+      assert.equal(j.error.model, upModel, "统一分类错误体要带模型 id")
+      assert.match(j.error.message, new RegExp(`模型 ${upModel}`))
+    }
+  }
+})
+
+test("loader: 本地冷却 429 文案与头写明模型名；无模型 body 时不乱编", async () => {
+  const gate = createRequestGate({ minIntervalMs: 0, jitterMs: 0, maxWaitMs: 0, rateCooldownMs: 60_000 })
+  const loader = makeLoader({}, {
+    gate,
+    fetch: async () => resp(429, { message: "slow down" }, { "retry-after": "60" }),
+  })
+  const l = await loader(async () => ({ type: "oauth", apiKey: "K-cool-model" }))
+  const first = await l.fetch("https://api.trustoken.cn/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash-1214" }),
+  })
+  // 第一次走上游（引擎重试一次后返回改写后的 429）
+  assert.equal(first.status, 429)
+  assert.equal(first.headers.get("x-magpie-error-model"), "deepseek-flash")
+
+  const second = await l.fetch("https://api.trustoken.cn/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify({ model: "deepseek-v4.1-flash-1214" }),
+  })
+  assert.equal(second.status, 429)
+  assert.equal(second.headers.get("x-trustoken-error-kind"), "local_cooldown")
+  assert.equal(second.headers.get("x-magpie-error-model"), "deepseek-flash")
+  const j2 = await second.json()
+  assert.equal(j2.error.model, "deepseek-flash")
+  assert.match(j2.error.message, /本地冷却中：.*（模型 deepseek-flash）/)
+
+  const third = await l.fetch("https://api.trustoken.cn/v1/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(third.status, 429)
+  assert.equal(third.headers.get("x-magpie-error-model"), null, "没带模型时不写模型头")
+  const j3 = await third.json()
+  assert.equal(j3.error.model, undefined)
+  assert.ok(!j3.error.message.includes("（模型"), "没带模型时文案不写模型")
+})

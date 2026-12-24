@@ -39,9 +39,8 @@ test("engineering: README 模型表与 MODELS 一致、无 13 模型旧文、入
 test("engineering: CHANGELOG 顶部记本轮、长度足够、含验证与未验证；NOTICE.md 存在", () => {
   const chg = read("CHANGELOG.md")
   const first = (chg.split(/^## /m)[1] ?? "").trim()
-  assert.ok(first.includes("2026-12-21"), "顶部一节应记本轮 2026-12-21 修复")
-  assert.match(first, /限时灵石|赠送灵石/, "顶部一节要记本轮赠送灵石按到期")
-  assert.match(chg, /人机验证/, "CHANGELOG 要保留签到 / 领奖人机验证记录")
+  assert.ok(first.includes("2026-12-24"), "顶部一节应记本轮 2026-12-24 修复")
+  assert.match(first, /error-model|x-magpie-error-model|模型 id/, "顶部一节要记本轮错误响应带出模型 id")
   assert.ok(first.includes("0.4.11"), "保留当前版本号段，供 check.mjs 识别")
   assert.ok(first.length >= 240, `顶部一节过短：${first.length}`)
   assert.match(first, /未验证/)

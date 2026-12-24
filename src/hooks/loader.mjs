@@ -23,8 +23,8 @@
 //   body.model 是 api.id（如 deepseek-flash），不归一会让「回显 == 请求」直接放行 raw。
 
 import { BASE } from "../context.mjs"
-import { publicModelIdOf, upstreamModelOfRequest } from "../catalog.mjs"
-import { rewriteRefusal, rewriteHttpError } from "../status.mjs"
+import { apiIdOf, publicModelIdOf, upstreamModelOfRequest } from "../catalog.mjs"
+import { ERROR_MODEL_HEADER, rewriteRefusal, rewriteHttpError, sanitizeModelId } from "../status.mjs"
 import { AIPY_UA } from "../ua.mjs"
 import { rewriteServedModelResponse } from "../pipeline/echo-model.mjs"
 import { accountKeyOf, sharedRequestGate } from "../infra/request-gate.mjs"
@@ -103,14 +103,38 @@ function retryableStatus(status) {
   return status === 408 || status === 429 || (status >= 500 && status <= 599)
 }
 
-function localCooldownResponse(retryAfterMs) {
+/**
+ * 本次请求实际发往上游的模型 id（用于错误响应头 / 错误体 / 文案定位是哪个模型出的错）。
+ * 优先取改写后的请求体；没有 body 时回退请求侧 hints（去 trustoken/ 等前缀并映射回上游 id）。
+ */
+export function upstreamModelFor(hints, upstreamInit) {
+  const fromBody = requestHints(upstreamInit).model
+  const raw = String(fromBody || hints?.model || "").trim()
+  if (!raw) return ""
+  const bare = raw.replace(/^(?:trustoken|aipy-pro|aipy)\//i, "").trim()
+  if (!bare) return ""
+  return sanitizeModelId(apiIdOf(bare) || bare)
+}
+
+/** 没走改写语义翻译的非 2xx 响应：只补 x-magpie-error-model 响应头，body 原样不动 */
+function withErrorModelHeader(res, model) {
+  if (!model || !res || typeof res.status !== "number" || res.status < 400) return res
+  const headers = new Headers(res.headers)
+  if (headers.get(ERROR_MODEL_HEADER)) return res
+  headers.set(ERROR_MODEL_HEADER, model)
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers })
+}
+
+function localCooldownResponse(retryAfterMs, model = "") {
   const sec = Math.max(1, Math.ceil(Number(retryAfterMs || 1000) / 1000))
+  const modelTag = model ? `（模型 ${model}）` : ""
   return new Response(
     JSON.stringify({
       error: {
         type: "trustoken_error",
         code: "trustoken_local_cooldown",
-        message: `本地冷却中：该账号刚被上游限流 / 拒绝，冷却剩余约 ${sec} 秒，本次没有发往上游`,
+        message: `本地冷却中：该账号刚被上游限流 / 拒绝${modelTag}，冷却剩余约 ${sec} 秒，本次没有发往上游`,
+        ...(model ? { model } : {}),
       },
     }),
     {
@@ -119,6 +143,7 @@ function localCooldownResponse(retryAfterMs) {
         "content-type": "application/json; charset=utf-8",
         "retry-after": String(sec),
         "x-trustoken-error-kind": "local_cooldown",
+        ...(model ? { [ERROR_MODEL_HEADER]: model } : {}),
       },
     },
   )
@@ -149,11 +174,13 @@ export function makeLoader(c, deps = {}) {
         // 请求侧标签（公开 id / 别名 / magpie 传来的 apiId）→ 目录公开 id，供回显判定使用
         const echoRequestModel = publicModelIdOf(hints.model)
         const upstreamInit = requestInitForUpstream(init)
+        // 实际发往上游的模型 id：错误响应头 / 错误体 / 本地冷却文案都带出它
+        const upstreamModel = upstreamModelFor(hints, upstreamInit)
         let res
         let attempt = 0
         for (;;) {
           const slot = await gate.acquire(accountKey)
-          if (slot.blocked) return localCooldownResponse(slot.retryAfterMs)
+          if (slot.blocked) return localCooldownResponse(slot.retryAfterMs, upstreamModel)
           try {
             res = await doFetch(input, upstreamInit)
             try {
@@ -177,16 +204,20 @@ export function makeLoader(c, deps = {}) {
           break
         }
 
-        // ① 400/422 语义翻译（只读 400/422 的 body）
-        let out = await rewriteRefusal(res)
-        // ② 401/402/403/404/429/408/5xx 统一分类 + 中文（只读错误响应）
-        out = await rewriteHttpError(out)
+        // ① 400/422 语义翻译（只读 400/422 的 body）；带出上游模型 id
+        let out = await rewriteRefusal(res, upstreamModel)
+        // ② 401/402/403/404/429/408/5xx 统一分类 + 中文（只读错误响应）；带出上游模型 id
+        out = await rewriteHttpError(out, upstreamModel)
+        // ②b 剩下的非 2xx（400 原样放行等）：只补 x-magpie-error-model 响应头，body 不动
+        if (out !== res) out = withErrorModelHeader(out, upstreamModel)
         // ③ 成功响应：model 回显 / reasoning 双写 / SSE 规范
         if (res && Number(res.status) >= 200 && Number(res.status) < 300) {
           out = await rewriteServedModelResponse(res, echoRequestModel || hints.model, {
             wantsStream: hints.wantsStream,
             sse: { idleMs: sseIdleMs },
           })
+        } else if (out === res) {
+          out = withErrorModelHeader(res, upstreamModel)
         }
         return out
       },

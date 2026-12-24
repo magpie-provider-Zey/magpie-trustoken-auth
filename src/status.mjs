@@ -124,6 +124,14 @@ import { redactText } from "./infra/redact.mjs"
 /** 给 magpie 的登录失效信号头（401 且确有登录失效证据时才加；绝不让模型级错误停号） */
 export const SIGN_IN_HEADER = "X-Magpie-Sign-In"
 
+/** 错误响应头：本次请求实际发往上游的模型 id（429/404/400 等一眼看出是哪个模型出的错） */
+export const ERROR_MODEL_HEADER = "x-magpie-error-model"
+
+/** 模型 id 做脱敏 + 去空白 + 截断（模型 id 来自请求体，进错误文案/响应头前统一清洗） */
+export function sanitizeModelId(model) {
+  return redactText(String(model ?? "").replace(/\s+/g, " ").trim()).slice(0, 120)
+}
+
 /** 登录失效证据：明确提到 token / 登录态 / 重新登录，不把泛泛的 unauthorized / model 403 当失效 */
 const SIGN_IN_EVIDENCE =
   /access\s*token\s*(?:无效|失效|过期|不存在|错误)|(?:无效|失效|过期)的?\s*(?:access\s*)?token|invalid\s+(?:access\s+)?(?:token|api[\s_-]?key)|(?:access\s+)?token\s*(?:is\s+)?(?:invalid|expired|revoked)|令牌\s*(?:无效|失效|过期|不存在|错误)|(?:api[\s_-]?key|密钥)\s*(?:无效|失效|错误)|未登录|请(?:先|重新)登录|重新登录|登录(?:态|令牌)?\s*(?:已)?(?:失效|过期)|login\s+(?:required|expired)|无权进行此操作/i
@@ -153,7 +161,7 @@ function hintSuffix(text, max = 300) {
  *   404 模型不可用 / 429 限流（保留 Retry-After）/ 5xx 上游异常。
  * 返回 { kind, message, markSignIn }；未知返回 kind:"passthrough"。
  */
-export function classifyHttpError(status, text, headers) {
+function classifyHttpErrorCore(status, text, headers) {
   const code = Number(status)
   const t = String(text ?? "")
   if (code === 401) {
@@ -240,11 +248,42 @@ export function classifyHttpError(status, text, headers) {
 }
 
 /**
+ * 非 2xx 响应的统一分类（不依赖 400/422 翻译）：
+ *   401 登录失效（有证据才标 Sign-In 头）/ 402 额度 / 403 风控·内容过滤·权限 /
+ *   404 模型不可用 / 429 限流（保留 Retry-After）/ 5xx 上游异常。
+ * 传入 modelId 时，文案开头写明「模型 <上游 id>」，方便一眼看出是哪个模型出的错。
+ * 返回 { kind, message, markSignIn }；未知返回 kind:"passthrough"。
+ */
+export function classifyHttpError(status, text, headers, modelId = "") {
+  const res = classifyHttpErrorCore(status, text, headers)
+  const model = sanitizeModelId(modelId)
+  if (model && res.message) res.message = `模型 ${model}：${res.message}`
+  return res
+}
+
+/** 在 JSON 错误体里补 error.model（已有就不覆盖）；不是 JSON / 没有 error 对象时原样返回 */
+function withErrorModelInBody(text, model) {
+  if (!model) return text
+  let json
+  try {
+    json = JSON.parse(text)
+  } catch {
+    return text
+  }
+  if (!json || typeof json !== "object" || Array.isArray(json)) return text
+  if (!json.error || typeof json.error !== "object" || Array.isArray(json.error)) return text
+  if (json.error.model !== undefined) return text
+  json.error = { ...json.error, model }
+  return JSON.stringify(json)
+}
+
+/**
  * 对 loader 拿到的非 2xx 响应套统一错误分类与中文提示。
  * 只处理 401/402/403/404/429/408/5xx（400/422 的语义翻译仍由 rewriteRefusal 负责）。
  * 未分类的状态原对象返回；不碰 2xx。
+ * 传入 modelId（实际发往上游的模型 id）时：响应头带 x-magpie-error-model，错误体带 error.model，文案带「模型 <id>」。
  */
-export async function rewriteHttpError(res) {
+export async function rewriteHttpError(res, modelId = "") {
   if (!res || !res.status) return res
   const code = Number(res.status)
   if (code >= 200 && code < 300) return res
@@ -257,12 +296,14 @@ export async function rewriteHttpError(res) {
   } catch {
     return res
   }
-  const c = classifyHttpError(code, text, res.headers)
+  const model = sanitizeModelId(modelId)
+  const c = classifyHttpError(code, text, res.headers, model)
   if (c.kind === "passthrough") return res
   const headers = new Headers(res.headers)
   headers.delete("content-length")
   headers.delete("content-encoding")
   if (c.markSignIn) headers.set(SIGN_IN_HEADER, "expired")
+  if (model) headers.set(ERROR_MODEL_HEADER, model)
   headers.set("x-trustoken-error-kind", c.kind)
   headers.set("content-type", "application/json; charset=utf-8")
   const body = JSON.stringify({
@@ -270,6 +311,7 @@ export async function rewriteHttpError(res) {
       type: "trustoken_error",
       code: `trustoken_${c.kind}`,
       message: c.message,
+      ...(model ? { model } : {}),
     },
   })
   return new Response(body, {
@@ -290,12 +332,15 @@ const REASON = {
  * 拦截上游响应：只把 400/422 里的「钱 / 渠道 / 模型 / 限流」翻译成 magpie 认的状态码，
  * 其余响应（含所有 2xx 流式响应）**原对象**返回 —— 绝不读干流。
  *
+ * 传入 modelId 时，改写后的响应带 x-magpie-error-model；原文是 JSON 且已有 error 对象时补 error.model。
+ *
  * 用法就是 loader 的 `fetch` 包装；也可以直接拿去测。
  *
  * @param {Response} res
+ * @param {string} [modelId] 实际发往上游的模型 id
  * @returns {Promise<Response>}
  */
-export async function rewriteRefusal(res) {
+export async function rewriteRefusal(res, modelId = "") {
   const status = res?.status
   if (status !== 400 && status !== 422) return res
   let text
@@ -306,15 +351,32 @@ export async function rewriteRefusal(res) {
   } catch {
     return res
   }
+  const model = sanitizeModelId(modelId)
   const mapped = classifyRefusal(status, text)
-  if (!mapped) return res
+  if (!mapped) {
+    // 原样放行的 400/422：不传模型 id 时返回同一个对象；传了就只补模型 id（头 + JSON error.model），语义不变
+    if (!model) return res
+    const headers = new Headers(res.headers)
+    headers.set(ERROR_MODEL_HEADER, model)
+    const nextText = withErrorModelInBody(text, model)
+    if (nextText !== text) {
+      headers.delete("content-length")
+      headers.delete("content-encoding")
+    }
+    return new Response(nextText === text ? res.body : nextText, {
+      status: res.status,
+      statusText: res.statusText,
+      headers,
+    })
+  }
   const headers = new Headers(res.headers)
   // body 已由 undici 解压，原 content-encoding / content-length 不再成立
   headers.delete("content-length")
   headers.delete("content-encoding")
   // 排障用：上游原本是几，为什么会走到这一步（magpie 会把响应头透给客户端）
   headers.set("x-trustoken-vendor-status", String(status))
-  return new Response(text, {
+  if (model) headers.set(ERROR_MODEL_HEADER, model)
+  return new Response(withErrorModelInBody(text, model), {
     status: mapped,
     statusText: REASON[mapped] ?? "",
     headers,
