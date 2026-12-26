@@ -11,7 +11,7 @@
 [![checkin](https://img.shields.io/badge/checkin-100%20%E7%81%B5%E7%9F%B3-2f81f7)](#签到与每日任务)
 [![license](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
-<sub>私人仓库 · 仅限受邀成员使用 · 基于 <code>MYCF711/magpie-trustoken-auth</code> 0.4.11 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
+<sub>非官方 · 独立分支 · 基于 <code>MYCF711/magpie-trustoken-auth</code> 0.4.11 · 维护 <a href="https://github.com/Zey0829">Zey0829</a></sub>
 
 </div>
 
